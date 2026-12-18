@@ -99,7 +99,6 @@ def broadening(x, y, vsini, vmac, resolution=None, epsilon=0.60):
 
     from PyAstronomy import pyasl
     from scipy.signal import fftconvolve
-    from scipy.integrate import quad
 
     def instrumental_profile(x, y, resolution):
         '''
@@ -163,43 +162,29 @@ def broadening(x, y, vsini, vmac, resolution=None, epsilon=0.60):
         if vsini == 0:
             y_rot = y
         else:
-            y_rot = pyasl.rotBroad(x, y, epsilon, vsini, edgeHandling='firstlast')
+            y_rot = _rot_broad(x, y, epsilon, vsini)
         return y_rot
 
     def vmacro_kernel(dlam, Ar, At, Zr, Zt):
         '''
-        Macroturbulent velocity kernel.
+        Macroturbulent velocity kernel (radial-tangential, Gray 2005).
+        The integral in the kernel has a closed form,
+            I(a) = int_0^a exp(-1/u^2) du = a exp(-1/a^2) - sqrt(pi) erfc(1/a),  a > 0,
+        and I(-a) = -I(a). This replaces one scipy.integrate.quad call per
+        kernel point (per component) and evaluates the whole kernel at once.
         '''
-        dlam[dlam == 0] = 1e-8
-        if Zr != Zt:
-            return np.array(
-                [
-                    (
-                        2
-                        * Ar
-                        * idlam
-                        / (np.sqrt(np.pi) * Zr ** 2)
-                        * quad(lambda u: np.exp(-1 / u ** 2), 0, Zr / idlam)[0]
-                        + 2
-                        * At
-                        * idlam
-                        / (np.sqrt(np.pi) * Zt ** 2)
-                        * quad(lambda u: np.exp(-1 / u ** 2), 0, Zt / idlam)[0]
-                    )
-                    for idlam in dlam
-                ]
-            )
-        else:
-            return np.array(
-                [
-                    (
-                        2 * Ar * idlam / (np.sqrt(np.pi) * Zr ** 2)
-                        + 2 * At * idlam / (np.sqrt(np.pi) * Zt ** 2)
-                    )
-                    * quad(lambda u: np.exp(-1 / u ** 2), 0, Zr / idlam)[0]
-                    for idlam in dlam
-                ]
-            )
+        from scipy.special import erfc
+
+        dlam = np.where(dlam == 0, 1e-8, dlam)
+
+        def _int(a):
+            aa = np.abs(a)
+            return np.sign(a) * (aa * np.exp(-1.0 / aa ** 2) - np.sqrt(np.pi) * erfc(1.0 / aa))
+
+        return (
+            2 * Ar * dlam / (np.sqrt(np.pi) * Zr ** 2) * _int(Zr / dlam)
+            + 2 * At * dlam / (np.sqrt(np.pi) * Zt ** 2) * _int(Zt / dlam)
+        )
 
     def vmac_broadening(wave, flux, vmacro_rad):
         '''
@@ -231,7 +216,7 @@ def broadening(x, y, vsini, vmac, resolution=None, epsilon=0.60):
         # Make sure the wavelength range is equidistant before applying the
         # convolution
         delta_wave = np.diff(wave).min()
-        range_wave = wave.ptp()
+        range_wave = np.ptp(wave)
         n_wave = int(range_wave / delta_wave) + 1
         wave_ = np.linspace(wave[0], wave[-1], n_wave)
         flux_ = np.interp(wave_, wave, flux)
@@ -273,6 +258,63 @@ def broadening(x, y, vsini, vmac, resolution=None, epsilon=0.60):
     y_inst = instrumental_profile(x, y_rot, resolution)
     return x, y_inst
 
+def _rot_broad(wvl, flux, epsilon, vsini):
+    '''Rotational broadening (Gray, linear limb darkening), numerically
+    equivalent to PyAstronomy.pyasl.rotBroad(..., edgeHandling='firstlast').
+
+    rotBroad builds, for every pixel, a kernel over the whole spectrum (N^2
+    operations in a Python loop), although the kernel is zero beyond
+    +-vsini/c * lambda. Here only that non-zero band (2*binnu + 1 pixels) is
+    evaluated, for all pixels at once. As in rotBroad, the kernel of each pixel
+    is computed at that pixel's own wavelength, and the spectrum is padded with
+    its first and last flux values.
+
+    Input
+    -----
+    wvl : ndarray
+      Wavelength (evenly spaced)
+    flux : ndarray
+      Flux
+    epsilon : float
+      Linear limb-darkening coefficient (0-1)
+    vsini : float
+      Projected rotational velocity in km/s (> 0)
+
+    Output
+    ------
+    y_rot : ndarray
+      Rotationally broadened flux
+    '''
+    sp = np.diff(wvl)
+    if abs(sp.max() - sp.min()) > 1e-6:
+        raise ValueError('rotational broadening: wavelength array is not evenly spaced.')
+    if vsini <= 0.0:
+        raise ValueError('rotational broadening: vsini must be positive.')
+    if (epsilon < 0) or (epsilon > 1.0):
+        raise ValueError('rotational broadening: epsilon must be between 0 and 1.')
+
+    dwl = wvl[1] - wvl[0]
+    n = len(flux)
+    vc = vsini / 299792.458
+    binnu = int(np.floor((vc * np.max(wvl)) / dwl)) + 1
+    flux_e = np.concatenate((np.full(binnu, flux[0]), flux, np.full(binnu, flux[-1])))
+    front = (wvl[0] - (np.arange(binnu) + 1) * dwl)[::-1]
+    end = wvl[-1] + (np.arange(binnu) + 1) * dwl
+    wvl_e = np.concatenate((front, wvl, end))
+
+    i = np.arange(n)[:, None] + binnu              # the pixels that are returned
+    j = i + np.arange(-binnu, binnu + 1)[None, :]  # their kernel support
+    refwvl = wvl_e[i]
+    dlmax = vc * refwvl
+    x = (refwvl - wvl_e[j]) / dlmax
+    c1 = 2.0 * (1.0 - epsilon) / (np.pi * dlmax * (1.0 - epsilon / 3.0))
+    c2 = epsilon / (2.0 * dlmax * (1.0 - epsilon / 3.0))
+    inside = np.abs(x) < 1.0
+    x2 = np.where(inside, 1.0 - x ** 2, 0.0)
+    g = np.where(inside, c1 * np.sqrt(x2) + c2 * x2, 0.0)
+    g /= g.sum(axis=1, keepdims=True) * dwl
+    return np.sum(flux_e[j] * g, axis=1) * dwl
+
 def _read_raw_moog(fname='summary.out'):
     '''Read the summary.out and return them
 
@@ -290,7 +332,7 @@ def _read_raw_moog(fname='summary.out'):
     '''
     import itertools
 
-    with open('summary.out', 'r') as f:
+    with open(fname, 'r') as f:
         f.readline()
         f.readline()
         start_wave, end_wave, step, flux_step = list(map(float, f.readline().split()))
