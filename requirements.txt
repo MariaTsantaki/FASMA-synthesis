@@ -1,4 +1,14 @@
-numpy>=2.0
+# Tested with Python 3.11 at the lower bounds below and with Python 3.13 at the
+# latest releases (numpy 2.5, scipy 1.18, pandas 3.1, astropy 8.0).
+numpy>=1.24
+scipy>=1.10
+pandas>=1.5
+matplotlib>=3.6
+astropy>=5.2
+PyAstronomy>=0.20
+PyYAML>=6.0
+periodictable>=1.6
+ numpy>=2.0
 scipy>=0.16
 matplotlib
 PyYAML
