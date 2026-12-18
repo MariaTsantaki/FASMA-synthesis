@@ -1,14 +1,27 @@
 #!/usr/bin/python
 from __future__ import division
 from periodictable import elements
-from scipy.interpolate import griddata
+from functools import lru_cache
+from scipy.interpolate import griddata, LinearNDInterpolator
 import numpy as np
 import gzip
 from .solar_abundance import solar
 from .utils import GetModels
 
+@lru_cache(maxsize=256)
+def _read_model_cached(fname):
+    with gzip.open(fname, 'rt') as f:
+        data = f.readlines()
+    model = np.loadtxt(data[23:-2])
+    model.setflags(write=False)  # shared between calls: keep it read-only
+    return model
+
 def read_model(fname):
     '''Read the KURUCZ model atmosphere.
+
+    Each grid file is decompressed and parsed only once per session: a
+    minimisation asks for the same 8-16 grid models hundreds of times.
+    The returned array is shared and read-only; copy it before changing it.
 
     Input
     -----
@@ -20,11 +33,7 @@ def read_model(fname):
     model : ndarray
       The correct atmosphere, the columns and tauross in a tuple
     '''
-
-    f = gzip.open(fname, compresslevel=1)
-    data = f.readlines()
-    model = np.loadtxt(data[23:-2])
-    return model
+    return _read_model_cached(fname)
 
 def solar_abundance(element):
     '''For a given atomic number, return solar abundance from Asplund et al. 2009.
@@ -47,6 +56,70 @@ def solar_abundance(element):
     index = elements.symbol(element).number
     return index, abundance
 
+def _interpolate_grid(params, atmtype):
+    '''Linear interpolation in the grid of model atmospheres (Kurucz or MARCS).
+
+    The original code called scipy.interpolate.griddata once per layer and per
+    column (~430 calls), and every call rebuilt the same Delaunay triangulation
+    of the grid points. griddata(method='linear') is LinearNDInterpolator, so
+    here the triangulation is built once and all layers and columns are
+    interpolated together; the result is the same.
+
+    Input
+    -----
+    params : list
+      Teff, logg, [Fe/H], vt. The first three are updated in place with the
+      values used for the interpolation (as before).
+    atmtype : str
+      'apogee_kurucz' or 'marcs'
+
+    Output
+    ------
+    newatm : ndarray
+      The interpolated atmosphere (6 columns + microturbulence), or False if
+      the grid models were not found.
+    '''
+    m = GetModels(params[0], params[1], params[2], atmtype=atmtype)
+    mdict = m.getmodels()
+    if mdict is False:
+        return False
+
+    params[0] = mdict['teff'][0]
+    params[1] = mdict['logg'][0]
+    params[2] = mdict['feh'][0]
+    teff, logg, feh = mdict['teff'], mdict['logg'], mdict['feh']
+
+    # Grid axes that are interpolated. For MARCS, a missing neighbour in logg
+    # or [Fe/H] leaves a single value on that axis, which is then dropped
+    # (as in the original interpolator_marcs).
+    axes = [teff, logg, feh]
+    if atmtype == 'marcs':
+        if len(logg[1]) == 1:
+            print('Fewer models for logg')
+            axes = [teff, feh]
+        elif len(feh[1]) == 1:
+            print('Fewer models for metallicity')
+            axes = [teff, logg]
+    # Same order as the models list: Teff outer, then logg, then [Fe/H]
+    grids = np.meshgrid(*[np.asarray(ax[1], dtype=float) for ax in axes], indexing='ij')
+    gridpoints = np.column_stack([g.ravel() for g in grids])
+    point = np.array([[ax[0] for ax in axes]], dtype=float)
+
+    models = [read_model(mname) for mname in mdict['models']]
+    nlayers = min(model.shape[0] for model in models)
+    values = np.stack([model[:nlayers, :6] for model in models])  # (nmodels, nlayers, 6)
+
+    interp = LinearNDInterpolator(gridpoints, values.reshape(len(models), -1), rescale=True)
+    newatm = interp(point).reshape(nlayers, 6)
+    if np.isnan(newatm).any():
+        raise ValueError(
+            'The interpolated %s atmosphere contains NaN at Teff=%s, logg=%s, [Fe/H]=%s.'
+            % (atmtype, params[0], params[1], params[2])
+        )
+
+    vt_array = np.zeros(nlayers) + params[-1] * 1e5
+    return np.hstack((newatm, vt_array[:, np.newaxis]))
+
 def interpolator_kurucz(params, atmtype='apogee_kurucz'):
     '''Interpolation for Kurucz model atmospheres.
     Input
@@ -59,53 +132,10 @@ def interpolator_kurucz(params, atmtype='apogee_kurucz'):
     newatm : ndarray
       The interpolated atmosphere, the columns and tauross in a tuple
     '''
-
-    m = GetModels(params[0], params[1], params[2], atmtype=atmtype)
-    mdict = m.getmodels()
-    if mdict is False:
-        return False
-
-    params[0] = mdict['teff'][0]
-    params[1] = mdict['logg'][0]
-    params[2] = mdict['feh'][0]
-    mnames = mdict['models']
-    teff = mdict['teff']
-    logg = mdict['logg']
-    feh = mdict['feh']
-    # Making the surrounding grid points
-    gridpoints = []
-    for temp in teff[1]:
-        for grav in logg[1]:
-            for metal in feh[1]:
-                gridpoints.append((temp, grav, metal))
-    gridpoints = np.asarray(gridpoints)
-    # Define the points to obtain at the end
-    teff = teff[0]
-    logg = logg[0]
-    feh = feh[0]
-    options = {'method': 'linear', 'rescale': True}
-
-    # Reading the models
-    models = []
-    for mname in mnames:
-        tatm = read_model(mname)
-        models.append(tatm)
-
-    layers = range(min([model.shape[0] for model in models]))
-    columns = range(6)
-    newatm = np.zeros((len(layers), len(columns)))
-    for layer in layers:
-        for column in columns:
-            tlayer = [model[layer, column] for model in models]
-            newatm[layer, column] = griddata(
-                gridpoints, tlayer, (teff, logg, feh), **options
-            )
-    vt_array = np.zeros(len(layers)) + params[-1] * 1e5
-    newatm = np.hstack((newatm, vt_array[:, np.newaxis]))
-    return newatm
+    return _interpolate_grid(params, atmtype)
 
 def interpolator_marcs(params, atmtype='marcs'):
-    '''Interpolation for Kurucz model atmospheres.
+    '''Interpolation for MARCS model atmospheres.
     Input
     -----
     params : ndarray
@@ -116,77 +146,7 @@ def interpolator_marcs(params, atmtype='marcs'):
     newatm : ndarray
       The interpolated atmosphere, the columns and tauross in a tuple
     '''
-
-    m = GetModels(params[0], params[1], params[2], atmtype=atmtype)
-    mdict = m.getmodels()
-    if mdict is False:
-        return False
-
-    params[0] = mdict['teff'][0]
-    params[1] = mdict['logg'][0]
-    params[2] = mdict['feh'][0]
-    mnames = mdict['models']
-    teff = mdict['teff']
-    logg = mdict['logg']
-    feh = mdict['feh']
-    # Making the surrounding grid points
-    gridpoints = []
-    if len(logg[1]) == 1:
-        for temp in teff[1]:
-                for metal in feh[1]:
-                    gridpoints.append((temp, metal))
-    elif len(feh[1]) == 1:
-        for temp in teff[1]:
-            for grav in logg[1]:
-                gridpoints.append((temp, grav))
-    else: 
-        for temp in teff[1]:
-            for grav in logg[1]:
-                for metal in feh[1]:
-                    gridpoints.append((temp, grav, metal))
-
-    gridpoints = np.asarray(gridpoints)
-    # Define the points to obtain at the end
-    teff_point = teff[0]
-    logg_point = logg[0]
-    feh_point = feh[0]
-    options = {'method': 'linear', 'rescale': True}
-    # Reading the models
-    models = []
-    for mname in mnames:
-        tatm = read_model(mname)
-        models.append(tatm)
-
-    layers = range(min([model.shape[0] for model in models]))
-    columns = range(6)
-    newatm = np.zeros((len(layers), len(columns)))
-
-    if len(logg[1]) == 1:
-        print('Fewer models for logg')
-        for layer in layers:
-            for column in columns:
-                tlayer = [model[layer, column] for model in models]
-                newatm[layer, column] = griddata(
-                gridpoints, tlayer, (teff_point, feh_point), **options
-                )
-    elif len(feh[1]) == 1:
-        print('Fewer models for metallicity')
-        for layer in layers:
-            for column in columns:
-                tlayer = [model[layer, column] for model in models]
-                newatm[layer, column] = griddata(
-                gridpoints, tlayer, (teff_point, logg_point), **options
-                )
-    else:
-        for layer in layers:
-            for column in columns:
-                tlayer = [model[layer, column] for model in models]
-                newatm[layer, column] = griddata(
-                gridpoints, tlayer, (teff_point, logg_point, feh_point), **options
-                )
-    vt_array = np.zeros(len(layers)) + params[-1] * 1e5
-    newatm = np.hstack((newatm, vt_array[:, np.newaxis]))
-    return newatm
+    return _interpolate_grid(params, atmtype)
 
 def interpolator(params, abund=0.0, elem=False, save=True, atmtype='apogee_kurucz', result=None):
     '''Function to connect all. For a given set of params, return a model atmosphere.
@@ -214,6 +174,7 @@ def interpolator(params, abund=0.0, elem=False, save=True, atmtype='apogee_kuruc
 
     params = list(params)
     if atmtype == 'marcs':
+        # newatm = interpolator_marcs(params, fesun=7.41, microlim=3.0)
         newatm = interpolator_marcs(params, atmtype=atmtype)
     elif atmtype == 'apogee_kurucz':
         newatm = interpolator_kurucz(params, atmtype=atmtype)
