@@ -4,7 +4,7 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.3885291.svg)](https://doi.org/10.5281/zenodo.3885291)
 
 
-
+NEWS: Some updates happened in 2026 to reduce the computation time. 
 
 # FASMA 2.0
 **Stellar spectral analysis package.**
