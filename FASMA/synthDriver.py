@@ -144,7 +144,7 @@ class FASMA:
             raise StopIteration
 
         if self.options['element']:
-            el = ['Li', 'N', 'O', 'C', 'Na', 'Mg', 'Al', 'Si', 'Ca', 'Sc', 'Ti', 'V', 'Cr', 'Mn', 'Ni', 'Fe']
+            el = ['Li', 'C', 'N', 'O', 'Na', 'Mg', 'Al', 'Si', 'Ca', 'Sc', 'Ti', 'V', 'Cr', 'Mn', 'Fe', 'Ni']
             if self.options['element'] not in el:
                 print(el)
                 message = 'This element is not in the line list:', self.options['element']
@@ -275,12 +275,12 @@ class FASMA:
                     'vsini',
                     'Li',
                     'erLi',
+                    'C',
+                    'erC',
                     'N',
                     'erN',
                     'O',
                     'erO',
-                    'C',
-                    'erC',
                     'Na',
                     'erNa',
                     'Mg',
@@ -301,10 +301,10 @@ class FASMA:
                     'erCr',
                     'Mn',
                     'erMn',
-                    'Ni',
-                    'erNi',
                     'Fe',
                     'erFe',
+                    'Ni',
+                    'erNi',
                     'chi^2',
                     'time',
                     'model',
@@ -438,12 +438,12 @@ class FASMA:
         self.logger.info('Minimization done.')
 
         # Make the output array to save results.
-        el = ['Li', 'N', 'O', 'C', 'Na', 'Mg', 'Al', 'Si', 'Ca', 'Sc', 'Ti', 'V', 'Cr', 'Mn', 'Ni', 'Fe']
+        el = ['Li', 'C', 'N', 'O', 'Na', 'Mg', 'Al', 'Si', 'Ca', 'Sc', 'Ti', 'V', 'Cr', 'Mn', 'Fe', 'Ni']
         a = np.empty(2 * len(el) + 1)
         a[:] = np.nan
         ind1 = (el.index(self.options['element'])*2)
         ind2 = ind1 + 1
-        a[ind1] = self.elemabund[0]
+        a[ind1] = self.elemabund[0] # convert to solar except Li
         a[ind2] = self.elemabund[1]
         a[-1] = self.elemabund[2]
         self.abund = a
