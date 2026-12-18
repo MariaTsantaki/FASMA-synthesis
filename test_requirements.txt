@@ -1,4 +1,3 @@
 # For running the tests (python -m pytest FASMA/tests)
 pytest
 coverage
- nose
