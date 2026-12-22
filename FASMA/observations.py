@@ -415,10 +415,10 @@ def plot(xobs, yobs, xinit, yinit, xfinal, yfinal, res=False, star='HD105', excl
             if res:
                 ax.plot(joined(xex), (yex - model(xex)) * 10, **circles)
  
-    # 3. Grey lines between the intervals.
+    # 3. Grey lines between the intervals and continuum line
     for offset in offsets[1:]:
-        ax.axvline(offset - gap / 2, color='0.7', lw=0.6, zorder=0)
- 
+        ax.axvline(offset - gap / 2, color='grey', lw=0.6, zorder=0)
+        ax.axhline(1.0, color='grey', ls='-', lw=0.7, zorder=10) 
     # 4. Ticks in real wavelength.
     def wavelength_label(position, _=None):
         wave = real_wavelength(position, starts, ends, offsets, jump)
