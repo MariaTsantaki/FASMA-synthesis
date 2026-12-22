@@ -441,7 +441,7 @@ def plot(xobs, yobs, xinit, yinit, xfinal, yfinal, res=False, star='HD105', excl
     update_ticks(ax)
     ax.callbacks.connect('xlim_changed', update_ticks)  # new ticks after zoom or pan
  
-    ax.set_xlabel(r'Wavelength $\AA{}$ (intervals joined, gaps left out)')
+    ax.set_xlabel(r'Wavelength $\AA{}$')
     ax.set_ylabel('Normalized flux')
     ax.set_title(str(star))
     ax.legend(loc='best', frameon=False)
