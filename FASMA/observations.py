@@ -146,49 +146,6 @@ def mad(data, axis=None):
 
     return np.median(np.absolute(data - np.median(data, axis)), axis)
 
-def local_norm_(obs_fname, r, snr=100, percentile=95, smooth=5, sigma_clip=3, window=10, poly_order=3):
-     # Define the area of Normalization
-    start_norm = r[0] - 2.0
-    end_norm = r[1] + 2.0 
-
-    # Read observations
-    wave, flux, delta_l = read_observations(obs_fname, start_norm, end_norm)
-
-    # Apply Savitzky-Golay filter to reduce noise before continuum selection
-    smoothed_flux = savgol_filter(flux, window_length=window, polyorder=poly_order)
-
-    # Select high-flux points for continuum estimation
-    threshold = np.percentile(smoothed_flux, percentile)
-    mask = smoothed_flux > threshold
-    cont_wave, cont_flux = wave[mask], flux[mask]  # Use original flux here
-
-    # Apply sigma clipping to remove noise spikes
-    median_flux = np.median(cont_flux)
-    std_flux = np.std(cont_flux)
-    clean_mask = (cont_flux > median_flux - sigma_clip * std_flux) & (cont_flux < median_flux + sigma_clip * std_flux)
-    cont_wave, cont_flux = cont_wave[clean_mask], cont_flux[clean_mask]
-
-    # Apply convex hull to the filtered points
-    points = np.column_stack((cont_wave, cont_flux))
-    hull = ConvexHull(points)
-
-    # Extract upper boundary (continuum points)
-    hull_wave = points[hull.vertices, 0]
-    hull_flux = points[hull.vertices, 1]
-
-    # Sort the points (convex hull does not guarantee order)
-    sorted_idx = np.argsort(hull_wave)
-    hull_wave, hull_flux = hull_wave[sorted_idx], hull_flux[sorted_idx]
-
-    # Spline interpolation for a smooth continuum
-    spline = interp.UnivariateSpline(hull_wave, hull_flux, s=smooth)
-    continuum = spline(wave)
-
-    # Normalize the spectrum
-    norm_flux = flux / continuum
-    delta_l = wave[1] - wave[0]
-    return wave, norm_flux, delta_l
-
 def local_norm(obs_fname, r, snr, plot=False):
     '''Very local Normalization function. Makes a linear fit from the maximum points
     of each segment.
