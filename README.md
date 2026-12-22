@@ -471,8 +471,6 @@ $ python -m pytest FASMA/tests
 Changes that affect results:
  
 - **Parameter errors** are corrected for correlated residuals (`autocorr_errors`, on by default), which makes them several times larger than before. The degrees of freedom now count only the free parameters. Parameters that end at a limit get an error of `nan` instead of 0.
-- **Model interpolation** is done in log for RHOX, gas pressure, electron density and opacity, which removes a bias in the gas pressure between log g grid points. Synthetic spectra change by up to ~0.015 in normalised flux, most between log g grid points.
-- **Grid gaps and edges** are handled by moving to the nearest point covered by the grid, with a warning. Before, distant models could be substituted without warning, which gave wrong or NaN atmospheres, or errors.
  
 Other changes:
  
@@ -483,7 +481,6 @@ Other changes:
 # Contributing
  
 FASMA needs input to improve. Users are welcome to ask questions, propose new features or report bugs, either by opening an issue on GitHub (preferably) or by contacting maria.tsantaki@inaf.it
- 
  
 # AUTHORS
  
