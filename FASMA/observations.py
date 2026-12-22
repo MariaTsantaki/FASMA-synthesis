@@ -4,9 +4,13 @@
 from __future__ import division
 import numpy as np
 from scipy.interpolate import InterpolatedUnivariateSpline
-import pandas as pd
 from astropy.io import fits
+import pandas as pd
+import matplotlib
 import matplotlib.pyplot as plt
+from scipy.spatial import ConvexHull
+from scipy.signal import savgol_filter
+import scipy.interpolate as interp
 
 def eso_fits(hdulist):
     '''A little demo utility to illustrate the ESO SDP 1D spectrum file format.
@@ -34,7 +38,7 @@ def eso_fits(hdulist):
     # 2. value of keyword PRODCATG must match SCIENCE.SPECTRUM*
     if not prodcatg.startswith('SCIENCE.SPECTRUM'):
         errorMessage = "Expected header keyword: PRODCATG = 'SCIENCE.SPECTRUM'\nFound: PRODCATG = '%s'\nFile not compliant with the 1d spectrum specifications\nof the ESO Science Data Product standard." % prodcatg
-        print('filename = %s   NOT COMPLIANT' % filename)
+        print('NOT COMPLIANT')
         print(errorMessage)
         return None
 
@@ -49,7 +53,7 @@ def eso_fits(hdulist):
         specaxisucd  = scihead['TUCD1'] # Gives the type of spectral axis (see SPECTRAL AXIS below)
     except:
         errorMessage='File not compliant with the 1D spectrum specifications of the ESO Science Data Product standard; some of the mandatory keywords were not found in primary header unit'
-        print('filename = %s   NOT COMPLIANT' % filename)
+        print('fNOT COMPLIANT')
         print('ERROR = %s' % (errorMessage))
         return None
 
@@ -73,7 +77,7 @@ def eso_fits(hdulist):
     try:
         tfields=int(scihead['TFIELDS'])
     except:
-        print('File %s is not a valid ESO SDP 1d spectrum (TFIELDS keyword missing)' % (filename))
+        print('File is not a valid ESO SDP 1d spectrum (TFIELDS keyword missing)')
         return None
 
     # METADATA PART
@@ -136,13 +140,54 @@ def eso_fits(hdulist):
     flux = np.array(flux, dtype=float)
     return wave, flux
 
-
 def mad(data, axis=None):
     '''Function to calculate the median average deviation.
     '''
 
     return np.median(np.absolute(data - np.median(data, axis)), axis)
 
+def local_norm_(obs_fname, r, snr=100, percentile=95, smooth=5, sigma_clip=3, window=10, poly_order=3):
+     # Define the area of Normalization
+    start_norm = r[0] - 2.0
+    end_norm = r[1] + 2.0 
+
+    # Read observations
+    wave, flux, delta_l = read_observations(obs_fname, start_norm, end_norm)
+
+    # Apply Savitzky-Golay filter to reduce noise before continuum selection
+    smoothed_flux = savgol_filter(flux, window_length=window, polyorder=poly_order)
+
+    # Select high-flux points for continuum estimation
+    threshold = np.percentile(smoothed_flux, percentile)
+    mask = smoothed_flux > threshold
+    cont_wave, cont_flux = wave[mask], flux[mask]  # Use original flux here
+
+    # Apply sigma clipping to remove noise spikes
+    median_flux = np.median(cont_flux)
+    std_flux = np.std(cont_flux)
+    clean_mask = (cont_flux > median_flux - sigma_clip * std_flux) & (cont_flux < median_flux + sigma_clip * std_flux)
+    cont_wave, cont_flux = cont_wave[clean_mask], cont_flux[clean_mask]
+
+    # Apply convex hull to the filtered points
+    points = np.column_stack((cont_wave, cont_flux))
+    hull = ConvexHull(points)
+
+    # Extract upper boundary (continuum points)
+    hull_wave = points[hull.vertices, 0]
+    hull_flux = points[hull.vertices, 1]
+
+    # Sort the points (convex hull does not guarantee order)
+    sorted_idx = np.argsort(hull_wave)
+    hull_wave, hull_flux = hull_wave[sorted_idx], hull_flux[sorted_idx]
+
+    # Spline interpolation for a smooth continuum
+    spline = interp.UnivariateSpline(hull_wave, hull_flux, s=smooth)
+    continuum = spline(wave)
+
+    # Normalize the spectrum
+    norm_flux = flux / continuum
+    delta_l = wave[1] - wave[0]
+    return wave, norm_flux, delta_l
 
 def local_norm(obs_fname, r, snr, plot=False):
     '''Very local Normalization function. Makes a linear fit from the maximum points
@@ -161,8 +206,8 @@ def local_norm(obs_fname, r, snr, plot=False):
     '''
 
     # Define the area of Normalization
-    start_norm = r[0] - 2.0
-    end_norm = r[1] + 2.0
+    start_norm = r[0] - 3.0
+    end_norm = r[1] + 3.0
     # Transform SNR to noise
     if snr is None:
         noise = 0.0
@@ -180,13 +225,13 @@ def local_norm(obs_fname, r, snr, plot=False):
     flux_obs = flux_clean
 
     # Normalization process
-    pol_fit = np.polyfit(wave_obs, flux_obs, 1)
+    pol_fit = np.polyfit(wave_obs, flux_obs, 2)
     fit_line = np.poly1d(pol_fit)
-    for i in range(5):
-        condition = flux_obs - fit_line(wave_obs) + noise > 0
+    for i in range(10):
+        condition = flux_obs - fit_line(wave_obs) + (1.41 * noise) > 0.0
         cont_wl = wave_obs[condition]
         cont_fl = flux_obs[condition]
-        pol_fit_new = np.polyfit(cont_wl, cont_fl, 1)
+        pol_fit_new = np.polyfit(cont_wl, cont_fl, 2)
         fit_line = np.poly1d(pol_fit_new)
 
     new_flux = flux_obs / fit_line(wave_obs)
@@ -197,7 +242,7 @@ def local_norm(obs_fname, r, snr, plot=False):
     # This plot is silent
     if plot:
         plt.plot(wave_obs, flux_obs, label='raw spectrum')
-        plt.plot(cont_points_wl, cont_points_fl, 'o')
+        plt.plot(cont_wl, cont_fl, 'o')
         plt.xlabel(r'Wavelength $\AA{}$')
         plt.ylabel('Normalized flux')
         plt.legend(loc='best', frameon=False)
@@ -215,7 +260,6 @@ def local_norm(obs_fname, r, snr, plot=False):
         plt.show()
 
     return wave, new_flux, delta_l
-
 
 def read_observations(fname, start_synth, end_synth):
     '''Read observed spectrum of different types and return wavelength and flux.
@@ -285,7 +329,6 @@ def read_observations(fname, start_synth, end_synth):
         wave_obs, flux_obs, delta_l = (None, None, None)
     return wave_obs, flux_obs, delta_l
 
-
 def read_obs_intervals(obs_fname, r, snr=None):
     '''Read only the spectral chunks from the observed spectrum and normalize
     the regions.
@@ -315,49 +358,138 @@ def read_obs_intervals(obs_fname, r, snr=None):
     print('SNR: %s' % snr)
     return xobs, yobs, delta_l
 
-
-def plot(xobs, yobs, xinit, yinit, xfinal, yfinal, res=False, star='HD105'):
-    '''Function to plot synthetic and observed spectra.
+def find_intervals(wave):
+    """Find the wavelength intervals of a spectrum.
+ 
+    Inside an interval the points are evenly spaced, so a jump larger than
+    2.5 times the usual step marks the start of the next interval.
+ 
+    Returns the start and end wavelength of each interval, and the jump size.
+    """
+    wave = np.sort(np.asarray(wave, dtype=float))
+    step = np.median(np.diff(wave))
+    jump = 2.5 * step
+    new_start = np.where(np.diff(wave) > jump)[0]   # last point before each jump
+    starts = np.append(wave[0], wave[new_start + 1])
+    ends = np.append(wave[new_start], wave[-1])
+    return starts, ends, jump
+ 
+def join_intervals(wave, starts, offsets):
+    """Move each point to its place on the joined axis.
+ 
+    A point in interval i is shifted so that the interval begins at offsets[i].
+    """
+    wave = np.asarray(wave, dtype=float)
+    i = np.searchsorted(starts, wave, side='right') - 1
+    i = np.clip(i, 0, len(starts) - 1)
+    return wave - starts[i] + offsets[i]
+ 
+def real_wavelength(position, starts, ends, offsets, jump):
+    """Inverse of join_intervals: from a position on the joined axis back to the
+    real wavelength. Returns None for a position in the gap between intervals."""
+    i = np.searchsorted(offsets, position, side='right') - 1
+    i = min(max(i, 0), len(starts) - 1)
+    wave = position - offsets[i] + starts[i]
+    if wave > ends[i] + jump:
+        return None
+    return wave
+ 
+def break_line(wave, flux, starts, offsets, jump):
+    """Positions on the joined axis for a line plot, with NaN at the end of
+    each interval so that matplotlib does not draw a line across the gaps."""
+    order = np.argsort(wave)
+    wave = np.asarray(wave, dtype=float)[order]
+    flux = np.asarray(flux, dtype=float)[order]
+    gaps = np.where(np.diff(wave) > jump)[0] + 1
+    x = join_intervals(wave, starts, offsets)
+    return np.insert(x, gaps, np.nan), np.insert(flux, gaps, np.nan)
+ 
+def plot(xobs, yobs, xinit, yinit, xfinal, yfinal, res=False, star='HD105', excluded=None):
+    """Plot the observed and synthetic spectra.
+ 
+    The wavelength intervals are placed next to each other, so the empty
+    wavelength range between them is left out. Thin grey lines separate the
+    intervals. Tick labels and the cursor readout give the real wavelength.
+ 
     Input
     -----
-    xobs : observed wavelength
-    yobs : observed flux
-    xinit : synthetic wavelength with initial parameters
-    yinit : synthetic flux with initial parameters
-    xfinal : synthetic wavelength with final parameters
-    yfinal : synthetic flux with final parameters
-    res: Flag to plot residuals
-
-    Output
-    ------
-    plots
-    '''
-
-    # if nothing exists, pass
-    if (xobs is None) and (xinit is None):
-        pass
-    # if there is not observed spectrum, plot only synthetic
+    xobs, yobs : observed spectrum
+    xinit, yinit : synthetic spectrum with the initial parameters
+    xfinal, yfinal : synthetic spectrum with the final parameters
+    res : plot the residuals (observed - final synthetic) x 10
+    star : title of the plot
+    excluded : (wavelength, flux) of the observed points removed by refine
+    """
+ 
+    if xobs is None and xinit is None:
+        return
+ 
+    # 1. Where each interval goes on the joined axis.
+    #    The intervals come from the synthetic spectrum, which is evenly spaced.
+    starts, ends, jump = find_intervals(xinit if xinit is not None else xobs)
+    widths = ends - starts
+    gap = 0.01 * widths.sum()                          # space between intervals
+    offsets = np.append(0.0, np.cumsum(widths + gap)[:-1])
+ 
+    def joined(wave):
+        return join_intervals(wave, starts, offsets)
+ 
+    # 2. Plot the spectra.
+    fig, ax = plt.gcf(), plt.gca()
     if xobs is None:
-        plt.plot(xinit, yinit, '.', label='synthetic')
-    # if all exist
+        ax.plot(joined(xinit), yinit, '.', label='synthetic')
     else:
-        plt.plot([min(xobs), max(xobs)],[1.0, 1.0], color='black')
-        plt.plot(xinit, yinit, '.', label='initial synthetic')
-        plt.plot(xobs, yobs, label='observed')
+        # continuum level at 1.0, drawn only over the intervals
+        ax.plot(*break_line(np.append(starts, ends), np.ones(2 * len(starts)), starts, offsets, jump),
+                color='black')
+        ax.plot(joined(xinit), yinit, '.', label='initial synthetic')
+        ax.plot(*break_line(xobs, yobs, starts, offsets, jump), label='observed')
         if xfinal is not None:
-            plt.plot(xfinal, yfinal, '.', label='final synthetic')
+            ax.plot(joined(xfinal), yfinal, '.', label='final synthetic')
         if res:
-            sl = InterpolatedUnivariateSpline(xfinal, yfinal, k=1)
-            ymodel = sl(xobs)
-            plt.plot(xobs, (yobs - ymodel) * 10, '.', label='residuals x10')
-    plt.xlabel(r'Wavelength $\AA{}$')
-    plt.ylabel('Normalized flux')
-    plt.title(str(star))
-    plt.legend(loc='best', frameon=False)
+            model = InterpolatedUnivariateSpline(xfinal, yfinal, k=1)
+            ax.plot(joined(xobs), (yobs - model(xobs)) * 10, '.', label='residuals x10')
+ 
+        # points removed by refine, on the spectrum and on the residuals
+        if excluded is not None and len(excluded[0]) > 0:
+            xex, yex = np.asarray(excluded[0]), np.asarray(excluded[1])
+            circles = dict(marker='o', ls='none', mfc='none', mec='black', mew=0.8, ms=5)
+            ax.plot(joined(xex), yex, label='excluded by refine', **circles)
+            if res:
+                ax.plot(joined(xex), (yex - model(xex)) * 10, **circles)
+ 
+    # 3. Grey lines between the intervals.
+    for offset in offsets[1:]:
+        ax.axvline(offset - gap / 2, color='0.7', lw=0.6, zorder=0)
+ 
+    # 4. Ticks in real wavelength.
+    def wavelength_label(position, _=None):
+        wave = real_wavelength(position, starts, ends, offsets, jump)
+        return '' if wave is None else '%.1f' % wave
+ 
+    def update_ticks(ax):
+        # Several intervals in view: a tick at the start of some of them (at most 8).
+        # Zoomed into one or two: ordinary ticks, keeping those inside an interval.
+        left, right = sorted(ax.get_xlim())
+        in_view = offsets[(offsets >= left) & (offsets <= right)]
+        if len(in_view) >= 3:
+            ticks = in_view[::int(np.ceil(len(in_view) / 8.0))]
+        else:
+            ticks = matplotlib.ticker.MaxNLocator(6).tick_values(left, right)
+            ticks = [t for t in ticks if left <= t <= right and wavelength_label(t) != '']
+        ax.set_xticks(ticks)                           # all inside the view: limits unchanged
+ 
+    ax.xaxis.set_major_formatter(plt.FuncFormatter(wavelength_label))
+    ax.format_coord = lambda x, y: 'wavelength=%s  flux=%.4f' % (wavelength_label(x) or 'gap', y)
+    update_ticks(ax)
+    ax.callbacks.connect('xlim_changed', update_ticks)  # new ticks after zoom or pan
+ 
+    ax.set_xlabel(r'Wavelength $\AA{}$ (intervals joined, gaps left out)')
+    ax.set_ylabel('Normalized flux')
+    ax.set_title(str(star))
+    ax.legend(loc='best', frameon=False)
     plt.show()
-    return
-
-
+    
 def snr(fname, plot=False):
     '''Calculate SNR using for various intervals.
     Input
@@ -412,26 +544,23 @@ def snr(fname, plot=False):
 
     # These regions are relatively free from absorption.
     snr_regions = [
-        [5744, 5746],
+        # [5744, 5746],
         [6048, 6052],
         [6068, 6076],
         [6682, 6686],
         [6649, 6652],
         [6614, 6616],
-        [5438.5, 5440],
-        [5449.5, 5051],
-        [5458, 5459.25],
-        [5498.3, 5500],
-        [5541.5, 5542.5],
+        # [5438.5, 5440],
+        # [5449.5, 5051],
+        # [5458, 5459.25],
+        # [5498.3, 5500],
+        # [5541.5, 5542.5],
     ]
 
     snr = [sub_snr(snr_region) for snr_region in snr_regions]
-
-    if len(snr):
-        snr = [value for value in snr if value != 0]
-        snr_clean = [value for value in snr if not np.isnan(value)]
-        snr_total = np.median(snr_clean)
-        snr = int(snr_total)
-        return snr
-    else:
+    snr = np.median(snr)
+    snr = int(snr)
+    if snr == 0:
         return None
+    else:
+        return snr
